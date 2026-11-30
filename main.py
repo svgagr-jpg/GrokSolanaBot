@@ -1,788 +1,681 @@
-import streamlit as st
-import sqlite3
-import requests
-import pandas as pd
+import os
 import time
 import math
-import logging
-from datetime import datetime, timezone, timedelta
+import hmac
+import hashlib
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any
+
+import requests
+import pandas as pd
+import streamlit as st
+import plotly.graph_objects as go
+from streamlit_autorefresh import st_autorefresh
 
 # ============================================================
-# FLUX — Solana meme coin paper-trading dashboard
-# Keeps the existing V7 database and table structure.
-# Paper trading only. No wallet connection or real transactions.
+# FLUX | paper-trading terminal
+# Paper trading only. No wallet connection. No real orders.
 # ============================================================
 
 APP_NAME = "FLUX"
-VERSION = "1.0"
-DB_FILE = "night_run_v7.db"  # Keep existing V7 data
-STARTING_BALANCE = 1000.0
-DEX_API = "https://api.dexscreener.com"
-TIMEOUT = 12
+DB_FILE = os.getenv("FLUX_DB_PATH", "flux_terminal.db")
+STARTING_CASH = 1000.0
+SCAN_INTERVAL = 60
+REFRESH_MS = 5000
+DEX_PROFILES = "https://api.dexscreener.com/token-profiles/latest/v1"
+DEX_PAIRS = "https://api.dexscreener.com/latest/dex/tokens/{}"
+SESSION_TIMEOUT = 60 * 60 * 8
+REQUEST_TIMEOUT = 12
 
 st.set_page_config(
-    page_title="FLUX",
-    page_icon="F",
+    page_title="FLUX // Terminal",
+    page_icon="◈",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger("flux")
-
-
 # ----------------------------- STYLE -----------------------------
-
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap');
-
-:root {
-    --bg: #08090d;
-    --panel: #101218;
-    --panel2: #141720;
-    --line: #252a36;
-    --muted: #858b9b;
-    --text: #f2f4f8;
-    --green: #b7f36b;
-    --red: #ff6b78;
-    --blue: #8ca8ff;
-}
-.stApp {
-    background:
-      radial-gradient(ellipse at 8% 0%, rgba(183,243,107,.075), transparent 28%),
-      radial-gradient(ellipse at 92% 8%, rgba(140,168,255,.07), transparent 30%),
-      var(--bg);
-    color: var(--text);
-    font-family: 'Manrope', sans-serif;
-}
-.block-container {max-width: 1540px; padding-top: 1.4rem; padding-bottom: 3rem;}
-[data-testid="stSidebar"] {background:#0b0d12; border-right:1px solid var(--line);}
-[data-testid="stMetric"] {
-    background: linear-gradient(145deg,#151922,#101218);
-    border:1px solid var(--line); border-radius:15px; padding:16px 18px;
-}
-[data-testid="stMetricLabel"] {color:var(--muted);}
-[data-testid="stMetricValue"] {font-family:'DM Mono',monospace; color:var(--text);}
-[data-testid="stMetricDelta"] {font-family:'DM Mono',monospace;}
-.stButton button {
-    border:1px solid #39452d; border-radius:10px;
-    background:linear-gradient(135deg,#c7ff79,#9edb52);
-    color:#11150c; font-weight:800; min-height:42px;
-}
-.stButton button:hover {border-color:#e1ffb8; color:#080a06;}
-.stDownloadButton button {
-    border-radius:10px; border:1px solid var(--line);
-    background:#171b25; color:var(--text);
-}
-div[data-testid="stTabs"] button {font-weight:700; color:#9298a8;}
-div[data-testid="stTabs"] button[aria-selected="true"] {color:var(--green);}
-hr {border-color:var(--line);}
-h1,h2,h3 {letter-spacing:-.04em;}
-.flux-card {
-    background:linear-gradient(145deg,#151922,#101218);
-    border:1px solid var(--line); border-radius:16px;
-    padding:18px 20px; margin-bottom:12px;
-}
-.eyebrow {
-    color:var(--green); font-family:'DM Mono',monospace;
-    font-size:11px; letter-spacing:2px; font-weight:500;
-}
-.muted {color:var(--muted);}
-.mono {font-family:'DM Mono',monospace;}
-.pill {
-    display:inline-block; padding:5px 9px; border-radius:20px;
-    background:#202633; color:#c8d0df; font-size:11px;
-    font-family:'DM Mono',monospace;
-}
-.green {color:var(--green);}
-.red {color:var(--red);}
-[data-testid="stDataFrame"] {border:1px solid var(--line); border-radius:12px;}
+:root { --bg:#080b12; --panel:#101622; --panel2:#0c121d; --line:#202b3b;
+        --muted:#8290a5; --text:#edf3ff; --cyan:#66f0d0; --violet:#9b8cff;
+        --red:#ff667d; --amber:#f5c46a; }
+html, body, [class*="css"] { font-family:'Manrope',sans-serif; }
+.stApp { background: radial-gradient(ellipse at 12% 0%, #17243b 0%, #080b12 42%, #080b12 100%); color:var(--text); }
+[data-testid="stHeader"] { background:rgba(8,11,18,.75); }
+[data-testid="stSidebar"] { background:linear-gradient(180deg,#0d1420,#090d15); border-right:1px solid var(--line); }
+[data-testid="stSidebar"] * { color:var(--text); }
+.block-container { padding-top:1.5rem; padding-bottom:3rem; max-width:1600px; }
+h1,h2,h3 { letter-spacing:-.04em; }
+h1 { font-weight:800; }
+p, label, .stCaption { color:var(--muted); }
+div[data-testid="stMetric"] { background:linear-gradient(145deg,#141e2d,#0e1520); border:1px solid #253247; padding:16px 18px; border-radius:16px; }
+div[data-testid="stMetricLabel"] { color:#91a0b7; font-size:.78rem; text-transform:uppercase; letter-spacing:.12em; }
+div[data-testid="stMetricValue"] { color:#f3f7ff; font-weight:800; }
+div[data-testid="stMetricDelta"] { font-family:'DM Mono',monospace; }
+.stButton button { border-radius:10px; border:1px solid #34465d; background:#172437; color:#eaf4ff; font-weight:700; transition:.18s ease; }
+.stButton button:hover { border-color:var(--cyan); color:var(--cyan); background:#1b2c3d; }
+.stButton button[kind="primary"] { background:linear-gradient(100deg,#58d9c2,#8d83ff); color:#071018; border:0; }
+.stTextInput input,.stNumberInput input,.stSelectbox div[data-baseweb="select"] { background:#0b121d; color:#edf3ff; border-color:#2a384c; border-radius:10px; }
+div[data-testid="stDataFrame"] { border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+hr { border-color:#202b3b; }
+.flux-brand { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
+.flux-mark { width:42px;height:42px;border-radius:13px;display:grid;place-items:center;
+ background:linear-gradient(135deg,#63f0cf,#9b8cff);color:#071018;font-size:25px;font-weight:900;
+ box-shadow:0 0 30px #66f0d033; }
+.flux-name { font-size:25px;font-weight:900;letter-spacing:.18em;color:#f4f7ff; }
+.flux-sub { font:11px 'DM Mono'; color:#7e91aa; letter-spacing:.18em; }
+.eyebrow { color:#8b9bb1; font:11px 'DM Mono'; letter-spacing:.18em; text-transform:uppercase; }
+.panel { background:linear-gradient(145deg,rgba(19,29,44,.96),rgba(12,18,29,.96)); border:1px solid #253247; border-radius:16px; padding:17px 19px; }
+.panel-title { font-size:13px; color:#9aabc1; letter-spacing:.12em; text-transform:uppercase; font-weight:800; }
+.big-number { font-size:28px; font-weight:800; letter-spacing:-.05em; color:#f3f7ff; }
+.good { color:#66f0d0!important; } .bad { color:#ff7186!important; } .warn { color:#f5c46a!important; }
+.pill { display:inline-block;padding:4px 9px;border-radius:99px;background:#1a2938;color:#8cebd7;font:10px 'DM Mono';letter-spacing:.1em;border:1px solid #315148; }
+div[data-testid="stTabs"] button { color:#94a4ba; font-weight:700; }
+div[data-testid="stTabs"] button[aria-selected="true"] { color:#66f0d0; border-bottom-color:#66f0d0; }
+.small-muted { color:#78889f; font-size:12px; }
+footer {visibility:hidden;}
 </style>
 """, unsafe_allow_html=True)
 
-
-# ----------------------------- STATE -----------------------------
-
-DEFAULTS = {
-    "tokens": [],
-    "last_scan": None,
-    "scan_count": 0,
-    "scan_error": "",
-    "auto_enabled": False,
-}
-for key, value in DEFAULTS.items():
-    if key not in st.session_state:
-        st.session_state[key] = value
-
-
 # ----------------------------- DATABASE -----------------------------
-
-def now():
-    return datetime.now(timezone.utc).isoformat()
-
 def db():
-    return sqlite3.connect(DB_FILE, timeout=30)
+    con = sqlite3.connect(DB_FILE, timeout=20, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    return con
 
 def init_db():
-    con = db()
-    cur = con.cursor()
-    cur.execute("""CREATE TABLE IF NOT EXISTS settings (
-        key TEXT PRIMARY KEY, value TEXT)""")
-    cur.execute("""CREATE TABLE IF NOT EXISTS portfolio (
-        id INTEGER PRIMARY KEY CHECK(id=1),
-        cash REAL NOT NULL, starting_balance REAL NOT NULL, created_at TEXT)""")
-    cur.execute("""CREATE TABLE IF NOT EXISTS positions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, token_address TEXT, symbol TEXT,
-        name TEXT, entry_price REAL, current_price REAL, quantity REAL,
-        invested REAL, stop_loss REAL, take_profit REAL, score REAL,
-        opened_at TEXT, status TEXT DEFAULT 'OPEN')""")
-    cur.execute("""CREATE TABLE IF NOT EXISTS trades (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, token_address TEXT, symbol TEXT,
-        side TEXT, price REAL, quantity REAL, amount REAL, pnl REAL DEFAULT 0,
-        reason TEXT, timestamp TEXT)""")
-    cur.execute("""CREATE TABLE IF NOT EXISTS price_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, token_address TEXT, symbol TEXT,
-        price REAL, timestamp TEXT)""")
-    cur.execute("""CREATE TABLE IF NOT EXISTS snapshots (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, cash REAL, market_value REAL,
-        equity REAL, realized_pnl REAL, timestamp TEXT)""")
-    cur.execute("""CREATE TABLE IF NOT EXISTS cooldowns (
-        token_address TEXT PRIMARY KEY, last_trade TEXT)""")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_trades_timestamp ON trades(timestamp)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_prices_token ON price_history(token_address)")
-    cur.execute("SELECT COUNT(*) FROM portfolio")
-    if cur.fetchone()[0] == 0:
-        cur.execute(
-            "INSERT INTO portfolio (id,cash,starting_balance,created_at) VALUES (1,?,?,?)",
-            (STARTING_BALANCE, STARTING_BALANCE, now()),
-        )
-    con.commit()
-    con.close()
+    with db() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_address TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            name TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            amount_usd REAL NOT NULL,
+            quantity REAL NOT NULL,
+            opened_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'OPEN'
+        );
+        CREATE TABLE IF NOT EXISTS trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_address TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            exit_price REAL,
+            amount_usd REAL NOT NULL,
+            pnl REAL NOT NULL DEFAULT 0,
+            opened_at TEXT NOT NULL,
+            closed_at TEXT,
+            status TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            equity REAL NOT NULL,
+            cash REAL NOT NULL,
+            open_value REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cooldowns (
+            token_address TEXT PRIMARY KEY,
+            until_ts REAL NOT NULL
+        );
+        """)
+        defaults = {
+            "cash": str(STARTING_CASH), "starting_cash": str(STARTING_CASH),
+            "auto_enabled": "0", "max_positions": "4", "trade_size": "25",
+            "stop_loss": "12", "take_profit": "35", "daily_loss_limit": "75",
+            "min_liquidity": "8000", "min_volume": "5000", "min_score": "72",
+            "cooldown_hours": "2", "last_scan": "0",
+        }
+        for k, v in defaults.items():
+            con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
 
-def portfolio_row():
-    con = db()
-    row = con.execute("SELECT cash,starting_balance FROM portfolio WHERE id=1").fetchone()
-    con.close()
-    return row or (STARTING_BALANCE, STARTING_BALANCE)
+def get_setting(key, default=None):
+    with db() as con:
+        row = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+def set_setting(key, value):
+    with db() as con:
+        con.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, str(value)))
 
 def cash():
-    return float(portfolio_row()[0])
+    return float(get_setting("cash", STARTING_CASH))
 
-def positions(status="OPEN"):
-    con = db()
-    rows = con.execute("""
-        SELECT id,token_address,symbol,name,entry_price,current_price,quantity,
-               invested,stop_loss,take_profit,score,opened_at,status
-        FROM positions WHERE status=? ORDER BY id DESC
-    """, (status,)).fetchall()
-    con.close()
-    return pd.DataFrame(rows, columns=[
-        "id","token_address","symbol","name","entry_price","current_price",
-        "quantity","invested","stop_loss","take_profit","score","opened_at","status"
-    ])
+def set_cash(value):
+    set_setting("cash", round(float(value), 8))
 
-def trades(limit=1000):
-    con = db()
-    rows = con.execute("""
-        SELECT token_address,symbol,side,price,quantity,amount,pnl,reason,timestamp
-        FROM trades ORDER BY id DESC LIMIT ?
-    """, (int(limit),)).fetchall()
-    con.close()
-    return pd.DataFrame(rows, columns=[
-        "address","symbol","side","price","quantity","amount","pnl","reason","timestamp"
-    ])
+def open_positions():
+    with db() as con:
+        return [dict(r) for r in con.execute("SELECT * FROM positions WHERE status='OPEN' ORDER BY id DESC").fetchall()]
 
-def realized_pnl():
-    con = db()
-    value = con.execute("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE side='SELL'").fetchone()[0]
-    con.close()
-    return float(value or 0)
+def all_trades(limit=500):
+    with db() as con:
+        return [dict(r) for r in con.execute("SELECT * FROM trades ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
 
-def daily_pnl():
-    day = datetime.now(timezone.utc).date().isoformat()
-    con = db()
-    value = con.execute(
-        "SELECT COALESCE(SUM(pnl),0) FROM trades WHERE side='SELL' AND timestamp LIKE ?",
-        (day + "%",),
-    ).fetchone()[0]
-    con.close()
-    return float(value or 0)
-
-def save_price(address, symbol, price):
-    con = db()
-    con.execute(
-        "INSERT INTO price_history (token_address,symbol,price,timestamp) VALUES (?,?,?,?)",
-        (address, symbol, float(price), now()),
-    )
-    con.commit()
-    con.close()
-
-def save_snapshot():
-    open_pos = positions()
-    market_value = 0.0
-    if not open_pos.empty:
-        market_value = float((open_pos.quantity * open_pos.current_price).sum())
-    con = db()
-    con.execute("""
-        INSERT INTO snapshots (cash,market_value,equity,realized_pnl,timestamp)
-        VALUES (?,?,?,?,?)
-    """, (cash(), market_value, cash() + market_value, realized_pnl(), now()))
-    con.commit()
-    con.close()
-
+def current_prices(addresses):
+    result = {}
+    for address in addresses:
+        pair = fetch_pair(address)
+        if pair:
+            result[address] = pair
+    return result
 
 # ----------------------------- MARKET DATA -----------------------------
-
-def num(value, default=0.0):
+@st.cache_data(ttl=45, show_spinner=False)
+def fetch_profiles():
     try:
-        result = float(value)
-        return result if math.isfinite(result) else default
+        r = requests.get(DEX_PROFILES, timeout=REQUEST_TIMEOUT, headers={"User-Agent": "FLUX-PaperTerminal/1.0"})
+        r.raise_for_status()
+        data = r.json()
+        return [x for x in data if x.get("chainId") == "solana" and x.get("tokenAddress")]
+    except Exception:
+        return []
+
+@st.cache_data(ttl=25, show_spinner=False)
+def fetch_pair(address):
+    try:
+        r = requests.get(DEX_PAIRS.format(address), timeout=REQUEST_TIMEOUT,
+                         headers={"User-Agent": "FLUX-PaperTerminal/1.0"})
+        r.raise_for_status()
+        pairs = r.json().get("pairs") or []
+        pairs = [p for p in pairs if p.get("chainId") == "solana"]
+        if not pairs:
+            return None
+        pairs.sort(key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0), reverse=True)
+        return pairs[0]
+    except Exception:
+        return None
+
+def safe_float(value, default=0.0):
+    try:
+        n = float(value)
+        return n if math.isfinite(n) else default
     except (TypeError, ValueError):
         return default
 
-@st.cache_data(ttl=25, show_spinner=False)
-def fetch_profiles():
-    response = requests.get(
-        f"{DEX_API}/token-profiles/latest/v1",
-        timeout=TIMEOUT,
-        headers={"User-Agent": "FLUX-paper-terminal"},
-    )
-    response.raise_for_status()
-    data = response.json()
-    if not isinstance(data, list):
-        return []
-    return [x for x in data if x.get("chainId") == "solana" and x.get("tokenAddress")]
-
-@st.cache_data(ttl=15, show_spinner=False)
-def fetch_pairs(address):
-    response = requests.get(
-        f"{DEX_API}/token-pairs/v1/solana/{address}",
-        timeout=TIMEOUT,
-        headers={"User-Agent": "FLUX-paper-terminal"},
-    )
-    response.raise_for_status()
-    data = response.json()
-    return data if isinstance(data, list) else []
-
-def market_data(profile):
-    address = profile.get("tokenAddress")
-    pairs = [p for p in fetch_pairs(address) if p.get("chainId") == "solana"]
-    if not pairs:
-        return None
-    pairs.sort(key=lambda p: num((p.get("liquidity") or {}).get("usd")), reverse=True)
-    pair = pairs[0]
-    base = pair.get("baseToken") or {}
-    liq = pair.get("liquidity") or {}
-    vol = pair.get("volume") or {}
-    tx = pair.get("txns") or {}
-    h1, h24 = tx.get("h1") or {}, tx.get("h24") or {}
-    change = pair.get("priceChange") or {}
-    return {
-        "address": address,
-        "symbol": base.get("symbol") or "UNKNOWN",
-        "name": base.get("name") or "Unknown",
-        "price": num(pair.get("priceUsd")),
-        "liquidity": num(liq.get("usd")),
-        "volume_5m": num(vol.get("m5")),
-        "volume_1h": num(vol.get("h1")),
-        "volume_24h": num(vol.get("h24")),
-        "buys_1h": num(h1.get("buys")),
-        "sells_1h": num(h1.get("sells")),
-        "buys_24h": num(h24.get("buys")),
-        "sells_24h": num(h24.get("sells")),
-        "change_5m": num(change.get("m5")),
-        "change_1h": num(change.get("h1")),
-        "change_24h": num(change.get("h24")),
-        "market_cap": num(pair.get("marketCap")),
-        "fdv": num(pair.get("fdv")),
-        "dex": pair.get("dexId", "unknown"),
-        "url": pair.get("url", ""),
-    }
-
-
-# ----------------------------- SCORING -----------------------------
-
-def score_token(t):
-    liq = t["liquidity"]
-    vol = t["volume_24h"]
-    buys, sells = t["buys_1h"], t["sells_1h"]
-    total = buys + sells
-    ratio = buys / max(sells, 1)
-
-    liq_score = 20 if liq >= 100000 else 17 if liq >= 50000 else 14 if liq >= 25000 else 10 if liq >= 10000 else 6 if liq >= 5000 else 0
-    vol_score = 20 if vol >= 500000 else 17 if vol >= 100000 else 14 if vol >= 50000 else 10 if vol >= 20000 else 6 if vol >= 5000 else 0
-    tx_score = min(15, total / 4) + (5 if ratio >= 2 else 3 if ratio >= 1.3 else 0)
-    tx_score = min(20, tx_score)
-
-    momentum = 0
-    if -5 <= t["change_5m"] <= 15: momentum += 5
-    if 0 <= t["change_1h"] <= 30: momentum += 7
-    if 0 <= t["change_24h"] <= 100: momentum += 8
-    if t["change_5m"] > 50: momentum -= 10
-    if t["change_1h"] > 100: momentum -= 10
-    momentum = max(0, min(20, momentum))
-
-    risk = 0
-    if liq < 5000: risk += 30
-    if vol < 5000: risk += 15
-    if sells == 0 and buys > 10: risk += 15
-    if t["change_5m"] > 80: risk += 15
-    if t["change_1h"] > 150: risk += 20
-    if t["price"] <= 0: risk += 100
-    risk = min(100, risk)
-
-    total_score = max(0, min(100, liq_score + vol_score + tx_score + momentum - risk * .35))
-    signal = "BUY" if total_score >= 75 and risk < 35 else "WATCH" if total_score >= 50 and risk < 60 else "AVOID"
-    t.update(score=round(total_score, 1), risk=round(risk, 1), signal=signal)
-    return t
-
-def scan_market(limit):
-    results, errors = [], 0
+def token_metrics(pair):
+    liq = safe_float((pair.get("liquidity") or {}).get("usd"))
+    vol = safe_float((pair.get("volume") or {}).get("h24"))
+    txns = pair.get("txns") or {}
+    h1 = txns.get("h1") or {}
+    buys = safe_float(h1.get("buys"))
+    sells = safe_float(h1.get("sells"))
+    change = safe_float((pair.get("priceChange") or {}).get("h24"))
+    price = safe_float(pair.get("priceUsd"))
+    fdv = safe_float(pair.get("fdv"))
+    age_hours = 9999
     try:
-        profiles = fetch_profiles()[:limit]
-    except Exception as exc:
-        st.session_state.scan_error = str(exc)
-        return []
-    bar = st.progress(0)
-    status = st.empty()
-    for i, profile in enumerate(profiles):
-        try:
-            status.caption(f"Scanning Solana tokens · {i + 1}/{len(profiles)}")
-            item = market_data(profile)
-            if item and item["price"] > 0:
-                results.append(score_token(item))
-        except Exception as exc:
-            errors += 1
-            log.warning("Token scan failed: %s", exc)
-        bar.progress((i + 1) / max(1, len(profiles)))
-        time.sleep(0.06)
-    bar.empty()
-    status.empty()
-    results.sort(key=lambda x: x["score"], reverse=True)
-    st.session_state.tokens = results
-    st.session_state.last_scan = now()
-    st.session_state.scan_count += 1
-    st.session_state.scan_error = f"{errors} token lookups failed" if errors else ""
-    return results
-
-
-# ----------------------------- PAPER EXECUTION -----------------------------
-
-def cooldown_active(address, minutes=30):
-    con = db()
-    row = con.execute("SELECT last_trade FROM cooldowns WHERE token_address=?", (address,)).fetchone()
-    con.close()
-    if not row:
-        return False
-    try:
-        return datetime.now(timezone.utc) - datetime.fromisoformat(row[0]) < timedelta(minutes=minutes)
+        created = safe_float(pair.get("pairCreatedAt")) / 1000
+        if created > 0:
+            age_hours = max(0, (time.time() - created) / 3600)
     except Exception:
-        return False
+        pass
+    return {"price": price, "liquidity": liq, "volume": vol, "buys": buys,
+            "sells": sells, "change": change, "fdv": fdv, "age_hours": age_hours}
 
-def open_trade(token, amount, stop_pct=10, take_pct=30):
-    price = num(token.get("price"))
-    amount = num(amount)
-    if price <= 0 or amount <= 0:
-        return False, "Invalid price or amount"
-    if amount > cash():
+def score_token(m):
+    score = 0
+    reasons = []
+    if m["liquidity"] >= 50000: score += 25; reasons.append("deep liquidity")
+    elif m["liquidity"] >= 15000: score += 18; reasons.append("usable liquidity")
+    elif m["liquidity"] >= 8000: score += 10
+    else: reasons.append("thin liquidity")
+    if m["volume"] >= 100000: score += 20
+    elif m["volume"] >= 25000: score += 15
+    elif m["volume"] >= 5000: score += 8
+    else: reasons.append("low volume")
+    total = m["buys"] + m["sells"]
+    if total >= 100 and m["buys"] > m["sells"]: score += 20; reasons.append("buy pressure")
+    elif total >= 30: score += 12
+    elif total >= 10: score += 6
+    else: reasons.append("low activity")
+    if m["change"] > -15 and m["change"] < 100: score += 10
+    elif m["change"] >= 100: reasons.append("extreme pump")
+    else: reasons.append("negative momentum")
+    if m["age_hours"] >= 2: score += 10
+    elif m["age_hours"] >= .5: score += 5
+    else: reasons.append("very new pair")
+    if m["sells"] == 0 and m["buys"] > 5: reasons.append("no sells detected")
+    else: score += 5
+    if m["fdv"] > 0 and m["liquidity"] > 0 and m["fdv"] / m["liquidity"] < 80: score += 10
+    return min(score, 100), ", ".join(reasons[:3]) or "balanced market data"
+
+def scan_market(max_tokens=45):
+    profiles = fetch_profiles()[:max_tokens]
+    rows = []
+    for profile in profiles:
+        address = profile.get("tokenAddress")
+        pair = fetch_pair(address)
+        if not pair:
+            continue
+        m = token_metrics(pair)
+        if m["price"] <= 0:
+            continue
+        score, reason = score_token(m)
+        base = pair.get("baseToken") or {}
+        rows.append({
+            "symbol": base.get("symbol") or "UNKNOWN",
+            "name": base.get("name") or "Unknown token",
+            "address": address,
+            "price": m["price"], "liquidity": m["liquidity"],
+            "volume": m["volume"], "change_24h": m["change"],
+            "buys_1h": int(m["buys"]), "sells_1h": int(m["sells"]),
+            "age_h": round(m["age_hours"], 1), "score": score,
+            "signal": "BUY" if score >= 72 and m["liquidity"] >= 8000 and m["volume"] >= 5000 else
+                      "WATCH" if score >= 48 else "AVOID",
+            "reason": reason, "url": pair.get("url") or "",
+        })
+    rows.sort(key=lambda x: (x["score"], x["liquidity"]), reverse=True)
+    return rows
+
+# ----------------------------- PAPER ENGINE -----------------------------
+def cooldown_active(address):
+    with db() as con:
+        row = con.execute("SELECT until_ts FROM cooldowns WHERE token_address=?", (address,)).fetchone()
+    return bool(row and row["until_ts"] > time.time())
+
+def buy_token(token, amount):
+    amount = float(amount)
+    if amount <= 0 or token["price"] <= 0:
+        return False, "Invalid order"
+    if cash() < amount:
         return False, "Not enough virtual cash"
-    address = token["address"]
-    if cooldown_active(address):
+    if any(p["token_address"] == token["address"] for p in open_positions()):
+        return False, "Position already open"
+    if len(open_positions()) >= int(get_setting("max_positions", 4)):
+        return False, "Maximum open positions reached"
+    if cooldown_active(token["address"]):
         return False, "Token is on cooldown"
-    current = positions()
-    if len(current) >= 10:
-        return False, "Maximum of 10 open positions reached"
-    if not current.empty and address in current.token_address.values:
-        return False, "Position already open for this token"
+    qty = amount / token["price"]
+    now = datetime.now(timezone.utc).isoformat()
+    with db() as con:
+        con.execute("""INSERT INTO positions(token_address,symbol,name,entry_price,amount_usd,quantity,opened_at,status)
+                       VALUES(?,?,?,?,?,?,?,'OPEN')""",
+                    (token["address"], token["symbol"], token["name"], token["price"], amount, qty, now))
+        con.execute("""INSERT INTO trades(token_address,symbol,side,entry_price,amount_usd,pnl,opened_at,status)
+                       VALUES(?,?,'BUY',?,?,0,?,'OPEN')""",
+                    (token["address"], token["symbol"], token["price"], amount, now))
+    set_cash(cash() - amount)
+    return True, f"Paper buy opened for ${amount:.2f}"
 
-    qty = amount / price
-    con = db()
-    con.execute("""
-        INSERT INTO positions (token_address,symbol,name,entry_price,current_price,
-        quantity,invested,stop_loss,take_profit,score,opened_at,status)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,'OPEN')
-    """, (
-        address, token.get("symbol", "UNKNOWN"), token.get("name", "Unknown"),
-        price, price, qty, amount, price * (1 - stop_pct / 100),
-        price * (1 + take_pct / 100), num(token.get("score")), now()
-    ))
-    con.execute("""
-        INSERT INTO trades (token_address,symbol,side,price,quantity,amount,pnl,reason,timestamp)
-        VALUES (?,?, 'BUY', ?,?,?,0,'PAPER_ENTRY',?)
-    """, (address, token.get("symbol", "UNKNOWN"), price, qty, amount, now()))
-    con.execute("UPDATE portfolio SET cash=cash-? WHERE id=1", (amount,))
-    con.execute("""
-        INSERT INTO cooldowns(token_address,last_trade) VALUES (?,?)
-        ON CONFLICT(token_address) DO UPDATE SET last_trade=excluded.last_trade
-    """, (address, now()))
-    con.execute(
-        "INSERT INTO price_history(token_address,symbol,price,timestamp) VALUES (?,?,?,?)",
-        (address, token.get("symbol", ""), price, now()),
-    )
-    con.commit()
-    con.close()
-    return True, "Paper position opened"
-
-def close_trade(position_id, price, reason="MANUAL"):
-    price = num(price)
-    if price <= 0:
-        return False, "Invalid exit price"
-    con = db()
-    row = con.execute("""
-        SELECT token_address,symbol,quantity,invested,status
-        FROM positions WHERE id=?
-    """, (int(position_id),)).fetchone()
-    if not row:
-        con.close()
-        return False, "Position not found"
-    address, symbol, qty, invested, status = row
-    if status != "OPEN":
-        con.close()
-        return False, "Position already closed"
-    proceeds = float(qty) * price
-    pnl = proceeds - float(invested)
-    con.execute("UPDATE positions SET current_price=?,status='CLOSED' WHERE id=?", (price, int(position_id)))
-    con.execute("""
-        INSERT INTO trades (token_address,symbol,side,price,quantity,amount,pnl,reason,timestamp)
-        VALUES (?,?,'SELL',?,?,?,?,?,?)
-    """, (address, symbol, price, qty, proceeds, pnl, reason, now()))
-    con.execute("UPDATE portfolio SET cash=cash+? WHERE id=1", (proceeds,))
-    con.execute(
-        "INSERT INTO price_history(token_address,symbol,price,timestamp) VALUES (?,?,?,?)",
-        (address, symbol, price, now()),
-    )
-    con.commit()
-    con.close()
+def sell_position(position_id, price, reason="MANUAL"):
+    with db() as con:
+        pos = con.execute("SELECT * FROM positions WHERE id=? AND status='OPEN'", (position_id,)).fetchone()
+        if not pos:
+            return False, "Position not found"
+        pos = dict(pos)
+        exit_value = pos["quantity"] * float(price)
+        pnl = exit_value - pos["amount_usd"]
+        now = datetime.now(timezone.utc).isoformat()
+        con.execute("UPDATE positions SET status='CLOSED' WHERE id=?", (position_id,))
+        con.execute("""UPDATE trades SET exit_price=?,pnl=?,closed_at=?,status=? 
+                       WHERE token_address=? AND status='OPEN' AND id=(SELECT MAX(id) FROM trades WHERE token_address=? AND status='OPEN')""",
+                    (price, pnl, now, reason, pos["token_address"], pos["token_address"]))
+        con.execute("INSERT INTO cooldowns(token_address,until_ts) VALUES(?,?) ON CONFLICT(token_address) DO UPDATE SET until_ts=excluded.until_ts",
+                    (pos["token_address"], time.time() + int(get_setting("cooldown_hours", 2)) * 3600))
+    set_cash(cash() + exit_value)
     return True, pnl
 
-def update_open_prices(token_list):
-    if not token_list:
-        return
-    price_map = {t["address"]: t for t in token_list}
-    current = positions()
-    if current.empty:
-        return
-    con = db()
-    for _, pos in current.iterrows():
-        item = price_map.get(pos.token_address)
-        if item:
-            con.execute("UPDATE positions SET current_price=? WHERE id=?", (item["price"], int(pos.id)))
-            con.execute(
-                "INSERT INTO price_history(token_address,symbol,price,timestamp) VALUES (?,?,?,?)",
-                (pos.token_address, pos.symbol, item["price"], now()),
-            )
-    con.commit()
-    con.close()
+def portfolio_state(price_map):
+    positions = open_positions()
+    market_value = 0.0
+    unrealized = 0.0
+    enriched = []
+    for p in positions:
+        pair = price_map.get(p["token_address"]) or fetch_pair(p["token_address"])
+        price = safe_float(pair.get("priceUsd")) if pair else p["entry_price"]
+        value = p["quantity"] * price
+        pnl = value - p["amount_usd"]
+        market_value += value
+        unrealized += pnl
+        enriched.append({**p, "current_price": price, "market_value": value,
+                         "pnl": pnl, "pnl_pct": (pnl / p["amount_usd"] * 100) if p["amount_usd"] else 0})
+    c = cash()
+    equity = c + market_value
+    return c, market_value, unrealized, equity, enriched
 
 def monitor_positions():
-    current = positions()
-    for _, pos in current.iterrows():
-        price = num(pos.current_price)
+    positions = open_positions()
+    for p in positions:
+        pair = fetch_pair(p["token_address"])
+        if not pair:
+            continue
+        price = safe_float(pair.get("priceUsd"))
         if price <= 0:
             continue
-        if price <= num(pos.stop_loss):
-            close_trade(pos.id, price, "STOP_LOSS")
-        elif price >= num(pos.take_profit):
-            close_trade(pos.id, price, "TAKE_PROFIT")
+        pct = (price / p["entry_price"] - 1) * 100
+        if pct <= -float(get_setting("stop_loss", 12)):
+            sell_position(p["id"], price, "STOP_LOSS")
+        elif pct >= float(get_setting("take_profit", 35)):
+            sell_position(p["id"], price, "TAKE_PROFIT")
 
-def run_sniper(token_list, size, max_open, min_score, loss_limit):
-    if daily_pnl() <= -abs(loss_limit):
-        return 0
-    opened = 0
-    for token in token_list:
-        if token.get("signal") != "BUY" or num(token.get("score")) < min_score:
-            continue
-        if num(token.get("risk")) >= 35 or num(token.get("liquidity")) < 5000 or num(token.get("volume_24h")) < 5000:
-            continue
-        if len(positions()) >= max_open:
+def auto_trade(rows):
+    if get_setting("auto_enabled", "0") != "1":
+        return []
+    results = []
+    daily_limit = float(get_setting("daily_loss_limit", 75))
+    today = datetime.now(timezone.utc).date().isoformat()
+    trades = all_trades(1000)
+    daily_pnl = sum(t["pnl"] for t in trades if t["closed_at"] and t["closed_at"][:10] == today)
+    if daily_pnl <= -daily_limit:
+        return ["Daily loss limit reached. Auto mode paused."]
+    for token in rows:
+        if len(open_positions()) >= int(get_setting("max_positions", 4)):
             break
-        ok, _ = open_trade(token, size)
+        if token["signal"] != "BUY":
+            continue
+        if token["score"] < int(get_setting("min_score", 72)):
+            continue
+        if token["liquidity"] < float(get_setting("min_liquidity", 8000)):
+            continue
+        if token["volume"] < float(get_setting("min_volume", 5000)):
+            continue
+        ok, msg = buy_token(token, float(get_setting("trade_size", 25)))
         if ok:
-            opened += 1
-    return opened
+            results.append(f"{token['symbol']}: {msg}")
+    return results
 
+def save_snapshot(equity, cash_value, open_value):
+    with db() as con:
+        last = con.execute("SELECT created_at FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
+        now = datetime.now(timezone.utc).isoformat()
+        if last and (datetime.now(timezone.utc) - datetime.fromisoformat(last["created_at"])).total_seconds() < 45:
+            return
+        con.execute("INSERT INTO snapshots(created_at,equity,cash,open_value) VALUES(?,?,?,?)",
+                    (now, equity, cash_value, open_value))
 
-# ----------------------------- ANALYTICS -----------------------------
+# ----------------------------- SECURITY / LOGIN -----------------------------
+def verify_pin(pin):
+    configured = os.getenv("FLUX_PIN", "").strip()
+    if not configured:
+        return True
+    return hmac.compare_digest(str(pin), configured)
 
-def metrics():
-    current = positions()
-    market_value = 0.0
-    invested = 0.0
-    if not current.empty:
-        market_value = float((current.quantity * current.current_price).sum())
-        invested = float(current.invested.sum())
-    equity = cash() + market_value
-    start = float(portfolio_row()[1])
-    return {
-        "cash": cash(), "market": market_value, "invested": invested,
-        "unrealized": market_value - invested, "realized": realized_pnl(),
-        "equity": equity, "return_pct": ((equity / start) - 1) * 100 if start else 0,
-    }
-
-def stats():
-    frame = trades(5000)
-    sells = frame[frame.side == "SELL"] if not frame.empty else pd.DataFrame()
-    if sells.empty:
-        return {"closed": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "profit_factor": 0.0}
-    wins = sells[sells.pnl > 0]
-    losses = sells[sells.pnl < 0]
-    gross_loss = abs(float(losses.pnl.sum()))
-    pf = float(wins.pnl.sum()) / gross_loss if gross_loss else 0.0
-    return {
-        "closed": len(sells), "wins": len(wins), "losses": len(losses),
-        "win_rate": len(wins) / len(sells) * 100, "profit_factor": pf,
-    }
-
-
-# ----------------------------- UI HELPERS -----------------------------
-
-def header():
-    m = metrics()
-    st.markdown(f"""
-    <div class="flux-card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:15px;flex-wrap:wrap">
-        <div>
-          <div class="eyebrow">SOLANA PAPER TRADING TERMINAL</div>
-          <div style="font-size:38px;font-weight:800;letter-spacing:-2px">FLUX<span style="color:#b7f36b">.</span></div>
-          <div class="muted" style="font-size:12px">Market intelligence · Scanner · Paper execution</div>
-        </div>
-        <div style="text-align:right">
-          <span class="pill">● SIMULATION MODE</span>
-          <div class="muted mono" style="margin-top:9px">{datetime.now().strftime("%d %b %Y · %H:%M:%S")}</div>
-        </div>
-      </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-def metric_row():
-    m = metrics()
-    cols = st.columns(5)
-    cols[0].metric("TOTAL EQUITY", f"${m['equity']:,.2f}", f"{m['return_pct']:+.2f}%")
-    cols[1].metric("AVAILABLE CASH", f"${m['cash']:,.2f}")
-    cols[2].metric("OPEN VALUE", f"${m['market']:,.2f}")
-    cols[3].metric("UNREALIZED P/L", f"${m['unrealized']:+,.2f}")
-    cols[4].metric("REALIZED P/L", f"${m['realized']:+,.2f}")
-
-def scanner_tab():
-    st.subheader("Market scanner")
-    st.caption("New Solana token profiles ranked by a simple rule-based score. Scores are not predictions.")
-    left, right = st.columns([1, 3])
-    with left:
-        limit = st.selectbox("Tokens per scan", [10, 20, 30, 40, 60], index=2)
-        if st.button("Scan market", use_container_width=True):
-            with st.spinner("Scanning token pairs..."):
-                scan_market(limit)
-                update_open_prices(st.session_state.tokens)
-                monitor_positions()
+def login_gate():
+    configured = os.getenv("FLUX_PIN", "").strip()
+    if not configured:
+        return True
+    if st.session_state.get("authenticated"):
+        return True
+    st.markdown("<div style='height:9vh'></div>", unsafe_allow_html=True)
+    left, center, right = st.columns([1, 1.1, 1])
+    with center:
+        st.markdown("<div class='panel' style='text-align:center;padding:32px'>"
+                    "<div class='flux-mark' style='margin:auto'>◈</div>"
+                    "<h1 style='margin:14px 0 0'>FLUX</h1>"
+                    "<div class='eyebrow'>SECURE TERMINAL ACCESS</div></div>", unsafe_allow_html=True)
+        pin = st.text_input("Access PIN", type="password", max_chars=64)
+        if st.button("UNLOCK TERMINAL", type="primary", use_container_width=True):
+            if verify_pin(pin):
+                st.session_state["authenticated"] = True
                 st.rerun()
-    with right:
-        if st.session_state.last_scan:
-            st.caption(f"Last scan: {st.session_state.last_scan} · Scan #{st.session_state.scan_count}")
-        if st.session_state.scan_error:
-            st.warning(st.session_state.scan_error)
-    data = st.session_state.tokens
-    if not data:
-        st.info("Run a scan to load tokens.")
-        return
-    df = pd.DataFrame(data)
-    cols = ["symbol","name","price","liquidity","volume_24h","change_1h","score","risk","signal"]
-    st.dataframe(
-        df[cols], use_container_width=True, hide_index=True,
-        column_config={
-            "price": st.column_config.NumberColumn("Price (USD)", format="%.10f"),
-            "liquidity": st.column_config.NumberColumn("Liquidity", format="$%.0f"),
-            "volume_24h": st.column_config.NumberColumn("24h volume", format="$%.0f"),
-            "change_1h": st.column_config.NumberColumn("1h change", format="%.2f%%"),
-            "score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100),
-            "risk": st.column_config.ProgressColumn("Risk", min_value=0, max_value=100),
-        },
-    )
-    choices = [f"{t['symbol']} · {t['address'][:7]}" for t in data]
-    selected = st.selectbox("Token details", choices)
-    token = data[choices.index(selected)]
-    a, b, c, d = st.columns(4)
-    a.metric("Score", f"{token['score']:.1f}/100")
-    b.metric("Risk", f"{token['risk']:.1f}/100")
-    c.metric("Liquidity", f"${token['liquidity']:,.0f}")
-    d.metric("24h volume", f"${token['volume_24h']:,.0f}")
-    st.markdown(f"**{token['name']} ({token['symbol']})** · `{token['address']}`")
-    if token.get("url"):
-        st.markdown(f"[Open pair on DexScreener]({token['url']})")
-    amount = st.number_input("Paper position size (USD)", min_value=1.0, max_value=max(1.0, cash()), value=min(25.0, max(1.0, cash())), step=5.0)
-    x, y = st.columns(2)
-    with x:
-        stop = st.number_input("Stop loss %", min_value=1.0, max_value=90.0, value=10.0)
-    with y:
-        take = st.number_input("Take profit %", min_value=1.0, max_value=500.0, value=30.0)
-    if st.button("Open paper position"):
-        ok, msg = open_trade(token, amount, stop, take)
-        if ok:
-            st.success(msg)
-            st.rerun()
-        else:
-            st.error(msg)
+            else:
+                st.error("Incorrect PIN")
+        st.caption("Set FLUX_PIN in your hosting secrets to enable this lock")
+    return False
 
-def positions_tab():
-    st.subheader("Open positions")
-    frame = positions()
-    if frame.empty:
-        st.info("No open positions yet.")
+# ----------------------------- HELPERS -----------------------------
+def money(v):
+    return f"${safe_float(v):,.2f}"
+
+def chart_equity():
+    with db() as con:
+        data = pd.read_sql_query("SELECT created_at,equity FROM snapshots ORDER BY id", con)
+    if data.empty:
+        return None
+    data["time"] = pd.to_datetime(data["created_at"], errors="coerce")
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=data["time"], y=data["equity"], mode="lines",
+                             line=dict(color="#66f0d0", width=2.5),
+                             fill="tozeroy", fillcolor="rgba(102,240,208,.08)",
+                             name="Equity"))
+    fig.update_layout(height=280, margin=dict(l=8,r=8,t=10,b=8),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      font=dict(color="#9aabc1"), xaxis=dict(showgrid=False),
+                      yaxis=dict(gridcolor="#202b3b", tickprefix="$"),
+                      showlegend=False)
+    return fig
+
+def token_table(rows):
+    if not rows:
+        st.info("No tokens found right now. Try scanning again in a moment.")
         return
-    frame["market_value"] = frame.quantity * frame.current_price
-    frame["pnl"] = frame.market_value - frame.invested
-    frame["pnl_pct"] = frame.pnl / frame.invested.replace(0, float("nan")) * 100
-    st.dataframe(frame[["symbol","entry_price","current_price","invested","market_value","pnl","pnl_pct","score"]],
-                 use_container_width=True, hide_index=True,
+    df = pd.DataFrame(rows)
+    view = df[["symbol","name","price","liquidity","volume","change_24h","score","signal","age_h"]].copy()
+    view.columns = ["Ticker","Token","Price USD","Liquidity","24h Volume","24h %","Score","Signal","Age h"]
+    st.dataframe(view, use_container_width=True, hide_index=True,
                  column_config={
-                     "entry_price": st.column_config.NumberColumn("Entry", format="%.10f"),
-                     "current_price": st.column_config.NumberColumn("Current", format="%.10f"),
-                     "invested": st.column_config.NumberColumn("Invested", format="$%.2f"),
-                     "market_value": st.column_config.NumberColumn("Value", format="$%.2f"),
-                     "pnl": st.column_config.NumberColumn("P/L", format="$%.2f"),
-                     "pnl_pct": st.column_config.NumberColumn("P/L %", format="%.2f%%"),
+                     "Price USD": st.column_config.NumberColumn(format="%.10f"),
+                     "Liquidity": st.column_config.NumberColumn(format="$%.0f"),
+                     "24h Volume": st.column_config.NumberColumn(format="$%.0f"),
+                     "24h %": st.column_config.NumberColumn(format="%.2f%%"),
+                     "Score": st.column_config.ProgressColumn(min_value=0,max_value=100,format="%d"),
                  })
-    for _, p in frame.iterrows():
-        with st.expander(f"{p.symbol} · P/L ${p.pnl:+.2f}"):
-            st.write(f"Entry ${p.entry_price:.10f} · Current ${p.current_price:.10f}")
-            st.write(f"Stop ${p.stop_loss:.10f} · Target ${p.take_profit:.10f}")
-            if st.button("Close position", key=f"close_{p.id}"):
-                ok, result = close_trade(p.id, p.current_price, "MANUAL")
-                if ok:
-                    st.success(f"Closed · P/L ${result:+.2f}")
-                    st.rerun()
-                st.error(result)
-
-def sniper_tab():
-    st.subheader("Auto sniper")
-    st.caption("Rule-based automatic paper entries. This only runs when the app is active and this page is rerun.")
-    st.session_state.auto_enabled = st.toggle("Enable auto sniper", value=st.session_state.auto_enabled)
-    a, b, c = st.columns(3)
-    with a:
-        size = st.number_input("Trade size", min_value=1.0, max_value=500.0, value=25.0, step=5.0)
-    with b:
-        maximum = st.slider("Max open positions", 1, 10, 5)
-    with c:
-        minimum = st.slider("Minimum score", 50, 100, 75)
-    loss_limit = st.number_input("Daily loss limit", min_value=1.0, max_value=500.0, value=50.0)
-    open_count = len(positions())
-    x, y, z = st.columns(3)
-    x.metric("Status", "ENABLED" if st.session_state.auto_enabled else "PAUSED")
-    y.metric("Open positions", f"{open_count}/{maximum}")
-    z.metric("Today's realized P/L", f"${daily_pnl():+.2f}")
-    if st.button("Run sniper once", use_container_width=True):
-        if not st.session_state.tokens:
-            st.warning("Scan the market first.")
-        else:
-            opened = run_sniper(st.session_state.tokens, size, maximum, minimum, loss_limit)
-            st.success(f"{opened} paper position(s) opened.")
-            st.rerun()
-    if st.session_state.auto_enabled:
-        st.info("Auto mode is armed, but this Streamlit-only version does not run continuously in the background. A separate cloud worker is needed for 24/7 execution.")
-
-def analytics_tab():
-    st.subheader("Performance")
-    s = stats()
-    m = metrics()
-    a, b, c, d = st.columns(4)
-    a.metric("Closed trades", s["closed"])
-    b.metric("Win rate", f"{s['win_rate']:.1f}%")
-    c.metric("Wins / losses", f"{s['wins']} / {s['losses']}")
-    d.metric("Profit factor", f"{s['profit_factor']:.2f}")
-    con = db()
-    history = pd.read_sql_query("SELECT equity,timestamp FROM snapshots ORDER BY id", con)
-    con.close()
-    st.markdown("#### Equity history")
-    if not history.empty:
-        history["timestamp"] = pd.to_datetime(history["timestamp"])
-        st.line_chart(history.set_index("timestamp")["equity"])
-    else:
-        st.caption("No snapshots yet. Save one from Settings to start the chart.")
-    st.markdown("#### Portfolio breakdown")
-    st.write({
-        "Cash": round(m["cash"], 2),
-        "Open position value": round(m["market"], 2),
-        "Unrealized P/L": round(m["unrealized"], 2),
-        "Realized P/L": round(m["realized"], 2),
-        "Total return %": round(m["return_pct"], 2),
-    })
-
-def history_tab():
-    st.subheader("Trade history")
-    frame = trades()
-    if frame.empty:
-        st.info("No trades recorded.")
-        return
-    st.dataframe(frame, use_container_width=True, hide_index=True)
-    st.download_button("Download CSV", frame.to_csv(index=False).encode("utf-8"),
-                       file_name="flux_trades.csv", mime="text/csv")
-
-def settings_tab():
-    st.subheader("Settings")
-    st.info("FLUX uses virtual funds only. It does not connect to a wallet or send transactions.")
-    st.warning("Never enter a seed phrase or private key into this app.")
-    st.write(f"Database file: `{DB_FILE}`")
-    if st.button("Save portfolio snapshot"):
-        save_snapshot()
-        st.success("Snapshot saved.")
-    frame = trades(10000)
-    if not frame.empty:
-        st.download_button("Export trade history", frame.to_csv(index=False).encode("utf-8"),
-                           file_name="flux_trade_history.csv", mime="text/csv")
-    st.markdown("#### Reset portfolio")
-    st.caption("This permanently deletes the V7 paper-trading records in the local database.")
-    confirm = st.checkbox("I understand and want to reset the paper portfolio")
-    if st.button("Reset portfolio", disabled=not confirm):
-        con = db()
-        for table in ("positions", "trades", "price_history", "snapshots", "cooldowns"):
-            con.execute(f"DELETE FROM {table}")
-        con.execute("UPDATE portfolio SET cash=?,starting_balance=?,created_at=? WHERE id=1",
-                    (STARTING_BALANCE, STARTING_BALANCE, now()))
-        con.commit()
-        con.close()
-        st.success("Portfolio reset.")
-        st.rerun()
-
 
 # ----------------------------- APP -----------------------------
+init_db()
+if not login_gate():
+    st.stop()
 
-def main():
-    init_db()
-    header()
-    metric_row()
-    st.markdown("")
-    tabs = st.tabs(["Overview", "Scanner", "Positions", "Auto sniper", "Analytics", "History", "Settings"])
-    with tabs[0]:
-        st.subheader("Overview")
-        m = metrics()
-        a, b, c = st.columns(3)
-        a.metric("Scanner tokens", len(st.session_state.tokens))
-        b.metric("Scans completed", st.session_state.scan_count)
-        c.metric("Daily realized P/L", f"${daily_pnl():+.2f}")
-        st.markdown("#### Current positions")
-        frame = positions()
-        if frame.empty:
-            st.caption("Your open positions will appear here.")
-        else:
-            st.dataframe(frame[["symbol","entry_price","current_price","invested","score"]],
-                         use_container_width=True, hide_index=True)
-        st.markdown("#### Quick actions")
-        st.caption("Use the Scanner tab to fetch current token data. Use Positions to manage paper trades.")
-    with tabs[1]:
-        scanner_tab()
-    with tabs[2]:
-        positions_tab()
-    with tabs[3]:
-        sniper_tab()
-    with tabs[4]:
-        analytics_tab()
-    with tabs[5]:
-        history_tab()
-    with tabs[6]:
-        settings_tab()
+st_autorefresh(interval=REFRESH_MS, key="flux_refresh")
+monitor_positions()
+
+# cache session market scan so refresh doesn't repeatedly hammer endpoints
+if "market_rows" not in st.session_state:
+    st.session_state["market_rows"] = []
+if "scan_time" not in st.session_state:
+    st.session_state["scan_time"] = 0.0
+if "scan_message" not in st.session_state:
+    st.session_state["scan_message"] = ""
+
+with st.sidebar:
+    st.markdown("""
+    <div class='flux-brand'>
+      <div class='flux-mark'>◈</div>
+      <div><div class='flux-name'>FLUX</div><div class='flux-sub'>SOLANA PAPER TERMINAL</div></div>
+    </div>
+    """, unsafe_allow_html=True)
+    st.markdown("<span class='pill'>● PAPER MODE ACTIVE</span>", unsafe_allow_html=True)
+    st.write("")
+    page = st.radio("WORKSPACE", ["Overview", "Token Scanner", "Positions", "Trade History", "Risk & Settings"], label_visibility="visible")
     st.divider()
-    st.caption("FLUX · PAPER TRADING ONLY · Market data by DexScreener · No wallet connection · No real transactions")
+    st.markdown("<div class='eyebrow'>ENGINE STATUS</div>", unsafe_allow_html=True)
+    st.markdown("<p class='small-muted'>Market feed · DexScreener</p>", unsafe_allow_html=True)
+    st.markdown("<p class='small-muted'>Execution · Virtual only</p>", unsafe_allow_html=True)
+    st.markdown("<p class='small-muted'>Database · SQLite</p>", unsafe_allow_html=True)
+    st.divider()
+    if st.button("LOCK SESSION", use_container_width=True):
+        st.session_state["authenticated"] = False
+        st.rerun()
+    st.caption("FLUX is a simulation. Prices may be delayed or unavailable.")
 
-if __name__ == "__main__":
-    main()
+st.markdown("<div class='eyebrow'>SOLANA // MARKET INTELLIGENCE</div>", unsafe_allow_html=True)
+st.title("FLUX Terminal")
+st.markdown("<span class='small-muted'>A focused paper-trading workspace for tracking new Solana tokens.</span>", unsafe_allow_html=True)
+
+# scan button available on all pages
+top_a, top_b, top_c = st.columns([1,1,3])
+with top_a:
+    if st.button("↻  SCAN MARKET", type="primary", use_container_width=True):
+        with st.spinner("Scanning Solana token profiles..."):
+            rows = scan_market()
+            st.session_state["market_rows"] = rows
+            st.session_state["scan_time"] = time.time()
+            st.session_state["scan_message"] = f"{len(rows)} tokens scanned"
+            auto_msgs = auto_trade(rows)
+            st.session_state["auto_messages"] = auto_msgs
+        st.rerun()
+with top_b:
+    if st.button("CLEAR CACHE", use_container_width=True):
+        fetch_profiles.clear()
+        fetch_pair.clear()
+        st.session_state["market_rows"] = []
+        st.rerun()
+with top_c:
+    last_scan = st.session_state.get("scan_time", 0)
+    label = datetime.fromtimestamp(last_scan).strftime("%H:%M:%S") if last_scan else "not yet scanned"
+    st.markdown(f"<div style='padding:10px 0' class='small-muted'>Last manual scan: <b>{label}</b> · Auto refresh: 5 sec · Scan interval: manual</div>", unsafe_allow_html=True)
+
+rows = st.session_state["market_rows"]
+price_map = current_prices([p["token_address"] for p in open_positions()])
+cash_value, open_value, unrealized, equity, enriched_positions = portfolio_state(price_map)
+save_snapshot(equity, cash_value, open_value)
+closed = [t for t in all_trades(1000) if t["status"] != "OPEN"]
+realized = sum(t["pnl"] for t in closed)
+
+# overview KPI strip
+if page == "Overview":
+    k1,k2,k3,k4 = st.columns(4)
+    k1.metric("TOTAL EQUITY", money(equity), f"{(equity/STARTING_CASH-1)*100:+.2f}%")
+    k2.metric("VIRTUAL CASH", money(cash_value))
+    k3.metric("OPEN P&L", money(unrealized), f"{(unrealized/max(1,sum(p['amount_usd'] for p in enriched_positions))*100):+.2f}%")
+    k4.metric("REALIZED P&L", money(realized), f"{len(closed)} closed trades")
+    st.write("")
+    left, right = st.columns([1.5,1])
+    with left:
+        st.markdown("<div class='panel-title'>Portfolio performance</div>", unsafe_allow_html=True)
+        fig = chart_equity()
+        if fig: st.plotly_chart(fig, use_container_width=True, config={"displayModeBar":False})
+        else: st.info("Portfolio chart will build as the terminal records snapshots.")
+    with right:
+        st.markdown("<div class='panel-title'>Execution controls</div>", unsafe_allow_html=True)
+        auto = st.toggle("Auto sniper", value=get_setting("auto_enabled","0")=="1")
+        set_setting("auto_enabled", "1" if auto else "0")
+        st.caption("Auto sniper evaluates tokens after a manual market scan. It does not run as an independent 24/7 worker.")
+        st.metric("Open positions", len(enriched_positions), f"max {get_setting('max_positions','4')}")
+        st.metric("Scanned tokens", len(rows))
+        if st.session_state.get("auto_messages"):
+            for msg in st.session_state["auto_messages"][:4]:
+                st.caption(msg)
+    st.write("")
+    st.markdown("<div class='panel-title'>Open positions</div>", unsafe_allow_html=True)
+    if enriched_positions:
+        p_df = pd.DataFrame(enriched_positions)[["symbol","entry_price","current_price","amount_usd","market_value","pnl","pnl_pct"]]
+        p_df.columns = ["Token","Entry","Current","Invested","Value","P&L","P&L %"]
+        st.dataframe(p_df, use_container_width=True, hide_index=True,
+                     column_config={"P&L":st.column_config.NumberColumn(format="$%.2f"),
+                                    "P&L %":st.column_config.NumberColumn(format="%.2f%%")})
+    else:
+        st.caption("No open positions yet. Scan the market and open a paper position.")
+
+elif page == "Token Scanner":
+    st.markdown("<div class='panel-title'>Live token discovery</div>", unsafe_allow_html=True)
+    st.caption("Scores are heuristic signals, not predictions. Always inspect the token and liquidity yourself.")
+    if rows:
+        token_table(rows)
+        st.divider()
+        st.subheader("Paper order")
+        choices = {f"{r['symbol']} · score {r['score']} · {r['address'][:7]}…": r for r in rows}
+        selected_label = st.selectbox("Choose token", list(choices.keys()))
+        selected = choices[selected_label]
+        a,b,c = st.columns([1,1,2])
+        with a:
+            amount = st.number_input("Order size USD", min_value=1.0, max_value=1000.0,
+                                     value=float(get_setting("trade_size","25")), step=5.0)
+        with b:
+            st.metric("Signal score", f"{selected['score']}/100")
+        with c:
+            st.markdown(f"<div class='small-muted'>Liquidity {money(selected['liquidity'])} · 24h volume {money(selected['volume'])}<br>{selected['reason']}</div>", unsafe_allow_html=True)
+        if st.button("OPEN PAPER POSITION", type="primary"):
+            ok,msg = buy_token(selected, amount)
+            st.success(msg) if ok else st.error(msg)
+            st.rerun()
+        if selected.get("url"):
+            st.markdown(f"[Open pair on DexScreener]({selected['url']})")
+    else:
+        st.info("Press SCAN MARKET to load the latest Solana token profiles.")
+
+elif page == "Positions":
+    st.markdown("<div class='panel-title'>Position management</div>", unsafe_allow_html=True)
+    if enriched_positions:
+        for p in enriched_positions:
+            pct = p["pnl_pct"]
+            with st.container(border=True):
+                x,y,z = st.columns([2,1,1])
+                x.markdown(f"**{p['symbol']}**  <span class='small-muted'>{p['token_address'][:9]}…</span>", unsafe_allow_html=True)
+                x.caption(f"Opened {p['opened_at'][:19].replace('T',' ')} UTC")
+                y.metric("Position value", money(p["market_value"]), f"{pct:+.2f}%")
+                z.metric("Unrealized P&L", money(p["pnl"]))
+                if z.button("CLOSE POSITION", key=f"close_{p['id']}"):
+                    ok,result = sell_position(p["id"], p["current_price"])
+                    st.success(f"Closed · P&L {money(result)}") if ok else st.error(result)
+                    st.rerun()
+    else:
+        st.info("No open positions.")
+    st.caption("Stop loss and take profit are checked when the app refreshes and market data is available.")
+
+elif page == "Trade History":
+    st.markdown("<div class='panel-title'>Trade ledger</div>", unsafe_allow_html=True)
+    trades = all_trades(1000)
+    if trades:
+        df = pd.DataFrame(trades)
+        cols = ["id","symbol","side","entry_price","exit_price","amount_usd","pnl","status","opened_at","closed_at"]
+        df = df[cols]
+        df.columns = ["ID","Token","Side","Entry","Exit","Size USD","P&L","Status","Opened","Closed"]
+        st.dataframe(df, use_container_width=True, hide_index=True,
+                     column_config={"P&L":st.column_config.NumberColumn(format="$%.2f"),
+                                    "Size USD":st.column_config.NumberColumn(format="$%.2f"),
+                                    "Entry":st.column_config.NumberColumn(format="%.10f"),
+                                    "Exit":st.column_config.NumberColumn(format="%.10f")})
+        csv = pd.DataFrame(trades).to_csv(index=False).encode("utf-8")
+        st.download_button("DOWNLOAD CSV", csv, "flux_trade_history.csv", "text/csv")
+    else:
+        st.info("No trades recorded yet.")
+
+elif page == "Risk & Settings":
+    st.markdown("<div class='panel-title'>Risk engine configuration</div>", unsafe_allow_html=True)
+    st.warning("These settings affect simulated trades only. Auto mode is not a guaranteed strategy.")
+    with st.form("risk_settings"):
+        a,b,c = st.columns(3)
+        with a:
+            trade_size = st.number_input("Default order size USD", 1.0, 1000.0, float(get_setting("trade_size","25")), 1.0)
+            max_pos = st.number_input("Max open positions", 1, 20, int(get_setting("max_positions","4")))
+            min_score = st.slider("Minimum auto score", 0, 100, int(get_setting("min_score","72")))
+        with b:
+            sl = st.number_input("Stop loss %", 1.0, 90.0, float(get_setting("stop_loss","12")), 1.0)
+            tp = st.number_input("Take profit %", 1.0, 500.0, float(get_setting("take_profit","35")), 1.0)
+            daily = st.number_input("Daily loss limit USD", 1.0, 1000.0, float(get_setting("daily_loss_limit","75")), 1.0)
+        with c:
+            min_liq = st.number_input("Minimum liquidity USD", 0.0, 10000000.0, float(get_setting("min_liquidity","8000")), 500.0)
+            min_vol = st.number_input("Minimum 24h volume USD", 0.0, 10000000.0, float(get_setting("min_volume","5000")), 500.0)
+            cooldown = st.number_input("Cooldown hours", 0, 168, int(get_setting("cooldown_hours","2")))
+        save = st.form_submit_button("SAVE CONFIGURATION", type="primary")
+        if save:
+            values = {"trade_size":trade_size,"max_positions":max_pos,"min_score":min_score,
+                      "stop_loss":sl,"take_profit":tp,"daily_loss_limit":daily,
+                      "min_liquidity":min_liq,"min_volume":min_vol,"cooldown_hours":cooldown}
+            for k,v in values.items(): set_setting(k,v)
+            st.success("Risk configuration saved")
+    st.divider()
+    st.subheader("Account & database")
+    st.write(f"Starting virtual balance: **{money(get_setting('starting_cash', STARTING_CASH))}**")
+    st.write(f"Current virtual cash: **{money(cash())}**")
+    st.caption(f"Database file: {DB_FILE}")
+    with st.expander("Danger zone"):
+        st.error("Resetting deletes all FLUX positions, trades, snapshots and settings.")
+        confirm = st.checkbox("I understand this permanently resets this local FLUX database")
+        if st.button("RESET FLUX DATABASE", disabled=not confirm):
+            with db() as con:
+                con.executescript("DROP TABLE IF EXISTS settings; DROP TABLE IF EXISTS positions; DROP TABLE IF EXISTS trades; DROP TABLE IF EXISTS snapshots; DROP TABLE IF EXISTS cooldowns;")
+            init_db()
+            st.session_state["market_rows"] = []
+            st.success("Local FLUX database reset")
+            st.rerun()
+
+st.markdown("<hr>", unsafe_allow_html=True)
+st.markdown(
+    "<div style='display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap'>"
+    "<span class='eyebrow'>FLUX // TERMINAL BUILD 1.0</span>"
+    "<span class='small-muted'>PAPER TRADING ONLY · NOT FINANCIAL ADVICE · MARKET DATA VIA DEXSCREENER</span>"
+    "</div>", unsafe_allow_html=True
+)
